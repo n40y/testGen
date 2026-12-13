@@ -11,4 +11,5 @@ RUN pip install --no-cache-dir pytest pytest-cov
 RUN useradd -m -u 1000 sandbox
 
 USER sandbox
+
 WORKDIR /app
