@@ -12,8 +12,14 @@ dependencies = [
     "pytest",
     "pytest-cov",
     "python-dotenv",
-    # + le SDK du fournisseur choisi (à ajouter quand llm.py sera écrit)
 ]
+
+[project.scripts]
+testgen = "testgen.cli:main"
+
+[project.optional-dependencies]
+# Uniquement pour LLM_PROVIDER=anthropic (le code quitte alors la machine)
+anthropic = ["anthropic"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -22,3 +28,5 @@ where = ["src"]
 # Évite que « pytest » lancé à la racine collecte references/ et samples/
 # (les tests de référence échouent volontairement sur les fonctions bugguées).
 testpaths = ["tests"]
+# Permet de lancer « pytest » sans avoir installé le paquet
+pythonpath = ["src"]

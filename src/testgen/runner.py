@@ -10,25 +10,37 @@ Utilisation de démonstration :
     python runner.py samples/my_file.py references/test_my_file.py
 """
 
-# ATTENTION :
-#    le code lancé ici s'exécute sur ta machine. Pour des tests générés
-#    par une IA, passer ensuite par Docker (sans réseau) dès que le prototype tourne.
-#    L'environnement réduit ci-dessous cache les variables (clé d'API), mais
-#    n'empêche PAS un test de lire des fichiers ou d'ouvrir une connexion réseau.
+# SÉCURITÉ :
+#    Les tests générés par une IA sont du code NON FIABLE. Par défaut ils
+#    s'exécutent dans un conteneur Docker : sans réseau, système de fichiers en
+#    lecture seule, sans privilèges, avec limites mémoire / processus / temps.
+#    Le mode "none" (exécution directe sur la machine) doit être demandé
+#    explicitement : il cache les variables d'environnement mais n'empêche PAS
+#    un test de lire des fichiers ou d'ouvrir une connexion réseau.
 
 
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
 # Variables d'environnement transmises au sous-processus (tout le reste est retiré).
 VARIABLES_AUTORISEES = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "LANG", "LC_ALL")
+
+SANDBOX_MODES = ("docker", "none")
+SANDBOX_IMAGE = "testgen-sandbox"
+DOCKERFILE = Path(__file__).resolve().parents[2] / "Dockerfile.sandbox"
+
+
+class SandboxUnavailable(RuntimeError):
+    """Docker is required (default) but cannot be used."""
 
 
 @dataclass
@@ -111,47 +123,136 @@ def _lire_couverture(
     return fichier, None
 
 
+def docker_available() -> tuple[bool, str]:
+    """
+    (True, "") if the Docker daemon answers, else (False, reason).
+    """
+    if shutil.which("docker") is None:
+        return False, "Docker n'est pas installé (commande 'docker' introuvable)."
+    try:
+        p = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"Docker ne répond pas : {error}"
+    if p.returncode != 0:
+        return False, "Le démon Docker ne répond pas (Docker Desktop est-il lancé ?)."
+    return True, ""
+
+
+def ensure_sandbox_image() -> None:
+    """
+    Builds the sandbox image once (needs network for pip, at build time only).
+    """
+    present = subprocess.run(["docker", "image", "inspect", SANDBOX_IMAGE],
+                             capture_output=True)
+    if present.returncode == 0:
+        return
+    if not DOCKERFILE.exists():
+        raise SandboxUnavailable(f"Dockerfile introuvable : {DOCKERFILE}")
+    print(f"Construction de l'image {SANDBOX_IMAGE} (une seule fois)...",
+          file=sys.stderr)
+    build = subprocess.run(
+        ["docker", "build", "-q", "-t", SANDBOX_IMAGE, "-f", str(DOCKERFILE),
+         str(DOCKERFILE.parent)],
+        capture_output=True, text=True,
+    )
+    if build.returncode != 0:
+        raise SandboxUnavailable(
+            "Échec de la construction de l'image Docker :\n" + build.stderr[-500:]
+        )
+
+
+def _pytest_args(test_name: str, stem: str, with_cov: bool, xml: str, cov: str):
+    args = ["-m", "pytest", test_name, "-p", "no:cacheprovider", f"--junitxml={xml}"]
+    if with_cov:
+        args += [f"--cov={stem}", f"--cov-report=json:{cov}"]
+    return args
+
+
+def docker_command(workdir: Path, name: str, pytest_args: list[str]) -> list[str]:
+    """
+    The `docker run` command: no network, read-only root, no capabilities,
+    no privilege escalation, bounded memory / CPU / processes.
+    """
+    return [
+        "docker", "run", "--rm", "--name", name,
+        "--network", "none",
+        "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--pids-limit", "128", "--memory", "512m", "--cpus", "1",
+        "-v", f"{workdir}:/app:rw", "-w", "/app",
+        "-e", "PYTHONDONTWRITEBYTECODE=1",
+        SANDBOX_IMAGE, "python", *pytest_args,
+    ]
+
+
 def lancer_tests(
     fichier_cible: str | Path,
     fichier_test: str | Path,
     delai: int = 30,
     ligne_debut: int | None = None,
     ligne_fin: int | None = None,
+    sandbox: str = "docker",
 ) -> ResultatTests:
     """
-    Copies the target and the tests into a temporary directory, then runs pytest.
-    If `line_debut` and `line_fin` are provided (ExtractedFunction.lineno and
+    Copies the target (and the .py files next to it, which it may import) and
+    the tests into a temporary directory, then runs pytest — in a Docker
+    container by default (`sandbox="docker"`), or directly with
+    `sandbox="none"` (unsafe for AI-generated tests).
+    If `ligne_debut` and `ligne_fin` are provided (ExtractedFunction.lineno and
     end_lineno), coverage is also calculated for that specific function.
     """
+    if sandbox not in SANDBOX_MODES:
+        raise ValueError(f"sandbox inconnu : {sandbox!r} ({', '.join(SANDBOX_MODES)})")
+
     cible = Path(fichier_cible)
     test = Path(fichier_test)
 
+    use_docker = sandbox == "docker"
+    if use_docker:
+        ok, raison = docker_available()
+        if not ok:
+            raise SandboxUnavailable(
+                raison + " Lancer Docker, ou accepter le risque avec "
+                "--unsafe-no-sandbox (exécution directe sur cette machine)."
+            )
+        ensure_sandbox_image()
+
     with tempfile.TemporaryDirectory(prefix="testgen_") as dossier:
         dossier = Path(dossier)
+        for voisin in cible.resolve().parent.glob("*.py"):
+            if voisin.name != test.name and not voisin.name.startswith("test_"):
+                shutil.copy2(voisin, dossier / voisin.name)
         shutil.copy2(cible, dossier / cible.name)
         shutil.copy2(test, dossier / test.name)
 
         rapport_xml = dossier / "result.xml"
         rapport_cov = dossier / "coverage.json"
 
-        commande = [
-            sys.executable, "-m", "pytest", test.name,
-            "-p", "no:cacheprovider",
-            f"--junitxml={rapport_xml.name}",
-            f"--cov={cible.stem}",
-            f"--cov-report=json:{rapport_cov.name}",
-        ]
+        # Dans l'image, pytest-cov est installé. En local, la couverture est
+        # facultative : on la saute si le plugin manque plutôt que d'échouer.
+        with_cov = use_docker or importlib.util.find_spec("pytest_cov") is not None
+        args = _pytest_args(test.name, cible.stem, with_cov,
+                            rapport_xml.name, rapport_cov.name)
+
+        if use_docker:
+            dossier.chmod(0o777)  # l'utilisateur du conteneur doit pouvoir écrire
+            name = f"testgen-{uuid.uuid4().hex[:12]}"
+            commande = docker_command(dossier, name, args)
+            env = None
+        else:
+            commande = [sys.executable, *args]
+            env = _environnement_minimal()
 
         try:
             processus = subprocess.run(
-                commande,
-                cwd=dossier,
-                env=_environnement_minimal(),
-                capture_output=True,
-                text=True,
-                timeout=delai,
+                commande, cwd=dossier, env=env,
+                capture_output=True, text=True, timeout=delai,
             )
         except subprocess.TimeoutExpired:
+            if use_docker:  # tuer le conteneur, pas seulement le client docker
+                subprocess.run(["docker", "kill", name], capture_output=True)
             return ResultatTests(
                 code_retour=None,
                 expire=True,
